@@ -8,4 +8,8 @@ class ModerationService:
 
     def predict(self, advertisement: Advertisement) -> bool:
         self._repository.save(advertisement)
+        return self.has_violation(advertisement)
+
+    @staticmethod
+    def has_violation(advertisement: Advertisement) -> bool:
         return not advertisement.is_verified_seller and advertisement.images_qty == 0

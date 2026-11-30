@@ -1,9 +1,12 @@
 import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException
+import asyncpg
+from fastapi import APIRouter, Depends, HTTPException, Query
 
+from database import get_connection
 from repositories.advertisements import AdvertisementRepository
+from repositories.postgres import ItemRepository
 from schemas import Advertisement
 from services.moderation import ModerationService
 
@@ -33,3 +36,21 @@ async def predict(
     except Exception:
         logger.exception("Ошибка при проверке объявления")
         raise HTTPException(status_code=500, detail="Internal server error") from None
+
+
+@router.post(
+    "/simple_predict",
+    response_model=bool,
+    responses={
+        400: {"description": "Некорректный идентификатор"},
+        404: {"description": "Объявление не найдено"},
+    },
+)
+async def simple_predict(
+    item_id: Annotated[int, Query(gt=0, le=2_147_483_647)],
+    connection: Annotated[asyncpg.Connection, Depends(get_connection)],
+) -> bool:
+    advertisement = await ItemRepository(connection).get_for_prediction(item_id)
+    if advertisement is None:
+        raise HTTPException(status_code=404, detail="Объявление не найдено")
+    return ModerationService.has_violation(advertisement)

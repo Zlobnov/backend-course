@@ -43,7 +43,7 @@ curl -X POST http://127.0.0.1:8000/predict \
 Проверка:
 
 ```bash
-pytest -v
+pytest -v tests/test_predict.py
 ```
 
 Тесты покрывают все сочетания подтверждения продавца и наличия изображений,
@@ -71,3 +71,53 @@ pip install -r hw2/requirements.txt
 ```
 
 Тесты запускаются отдельно из каждой папки, как указано в условиях.
+
+## ДЗ3. PostgreSQL и предсказание по объявлению
+
+`POST /simple_predict?item_id=…` принимает идентификатор объявления в строке
+запроса. Сервис одним `JOIN` получает из PostgreSQL объявление и статус
+продавца, затем применяет то же правило модерации, что и `/predict`.
+Ответ — JSON-значение `true` или `false`. Для отсутствующего объявления
+сервис возвращает `404`, для пропущенного или некорректного идентификатора — `400`.
+
+### Запуск
+
+Из корня репозитория, в активированном виртуальном окружении:
+
+```bash
+pip install -r requirements-dev.txt
+docker compose up -d --wait
+pgmigrate -d db -t latest migrate
+pytest -q
+fastapi dev
+```
+
+Для сборки зависимости `psycopg2` утилите `pgmigrate` могут понадобиться
+C-компилятор и `pg_config` из пакета разработки PostgreSQL (`libpq-dev`
+в Debian/Ubuntu, `libpq` в Homebrew). Каталог с `pg_config` должен быть в `PATH`.
+По умолчанию приложение и миграция используют базу `hw` на `localhost:5435`.
+
+### Пример
+
+Создайте продавца и объявление в запущенной БД. Последняя команда SQL вернёт
+идентификатор, который нужно подставить в запрос.
+
+```bash
+docker compose exec -T postgres psql -U postgres -d hw <<'SQL'
+WITH seller AS (
+    INSERT INTO users (first_name, last_name, is_verified, violations_qty)
+    VALUES ('Анна', 'Иванова', false, 0)
+    RETURNING id
+)
+INSERT INTO advertisements (seller_id, name, description, category, images_qty)
+SELECT id, 'Велосипед', 'Городской велосипед', 2, 0 FROM seller
+RETURNING id;
+SQL
+```
+
+Если база вернула `1`, запрос ниже вернёт `true` — у продавца без
+подтверждения в объявлении нет изображений.
+
+```bash
+curl -X POST 'http://127.0.0.1:8000/simple_predict?item_id=1'
+```
