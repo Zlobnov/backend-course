@@ -10,6 +10,9 @@ from schemas import Advertisement
 from services.moderation import ModerationService
 
 
+pytestmark = pytest.mark.usefixtures("fast_model")
+
+
 @pytest.fixture
 def payload():
     return {

@@ -4,11 +4,13 @@ from typing import Annotated
 import asyncpg
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Query
 
-from database import get_connection
+from database import get_connection, open_connection
 from repositories.advertisements import AdvertisementRepository
-from repositories.postgres import ItemRepository
+from repositories.cache import ResultCache, open_cache
+from repositories.predictions import PredictionRepository
 from repositories.tasks import TaskRepository
 from schemas import Advertisement, ModerationRequest
+from services import moderation
 from services.audit import audit_prediction
 from services.moderation import ModerationService
 
@@ -19,6 +21,15 @@ repository = AdvertisementRepository()
 
 def get_moderation_service() -> ModerationService:
     return ModerationService(repository)
+
+
+async def get_cache():
+    async with open_cache() as cache:
+        yield cache
+
+
+def get_prediction_repository(cache: Annotated[ResultCache, Depends(get_cache)]):
+    return PredictionRepository(cache, open_connection)
 
 
 @router.post(
@@ -35,6 +46,7 @@ async def predict(
     service: Annotated[ModerationService, Depends(get_moderation_service)],
 ) -> bool:
     try:
+        await moderation.model_delay()
         result = service.predict(advertisement)
         background_tasks.add_task(audit_prediction, advertisement.item_id, result, "/predict")
         return result
@@ -54,12 +66,11 @@ async def predict(
 async def simple_predict(
     background_tasks: BackgroundTasks,
     item_id: Annotated[int, Query(gt=0, le=2_147_483_647)],
-    connection: Annotated[asyncpg.Connection, Depends(get_connection)],
+    predictions: Annotated[PredictionRepository, Depends(get_prediction_repository)],
 ) -> bool:
-    advertisement = await ItemRepository(connection).get_for_prediction(item_id)
-    if advertisement is None:
+    result = await predictions.predict_item(item_id)
+    if result is None:
         raise HTTPException(status_code=404, detail="Объявление не найдено")
-    result = ModerationService.has_violation(advertisement)
     background_tasks.add_task(audit_prediction, item_id, result, "/simple_predict")
     return result
 
@@ -78,9 +89,19 @@ async def async_predict(
 @router.get("/moderation_result/{task_id}")
 async def moderation_result(
     task_id: Annotated[int, Path(gt=0, le=2_147_483_647)],
-    connection: Annotated[asyncpg.Connection, Depends(get_connection)],
+    predictions: Annotated[PredictionRepository, Depends(get_prediction_repository)],
 ):
-    result = await TaskRepository(connection).get(task_id)
+    result = await predictions.get_task(task_id)
     if result is None:
         raise HTTPException(status_code=404, detail="Задача не найдена")
-    return dict(result)
+    return result
+
+
+@router.post("/close")
+async def close(
+    item_id: Annotated[int, Query(gt=0, le=2_147_483_647)],
+    predictions: Annotated[PredictionRepository, Depends(get_prediction_repository)],
+):
+    if not await predictions.close(item_id):
+        raise HTTPException(status_code=404, detail="Объявление не найдено")
+    return {"item_id": item_id, "is_closed": True}

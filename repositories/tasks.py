@@ -14,7 +14,7 @@ class TaskRepository:
         async with self.connection.transaction():
             # Параллельные запросы по одному объявлению попадают в outbox по очереди.
             item = await self.connection.fetchval(
-                "SELECT id FROM advertisements WHERE id = $1 FOR NO KEY UPDATE", item_id
+                "SELECT id FROM advertisements WHERE id = $1 AND NOT is_closed FOR NO KEY UPDATE", item_id
             )
             if item is None:
                 return None
@@ -36,5 +36,5 @@ class TaskRepository:
     async def get(self, task_id: int) -> asyncpg.Record | None:
         return await self.connection.fetchrow(
             "SELECT id AS task_id, status, is_violation, error_message "
-            "FROM moderation_results WHERE id = $1", task_id,
+            "FROM moderation_results WHERE id = $1 FOR SHARE", task_id,
         )

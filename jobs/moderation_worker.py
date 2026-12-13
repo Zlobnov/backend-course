@@ -10,10 +10,13 @@ import asyncpg
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, TopicPartition
 from aiokafka.errors import KafkaError
 from pydantic import AwareDatetime, BaseModel, Field, ValidationError
+from redis.exceptions import RedisError
 
 from database import get_database_url
 from jobs.kafka import BROKERS, DLQ, REQUESTS
+from repositories.cache import open_cache, task_key
 from repositories.postgres import ItemRepository
+from services import moderation
 from services.moderation import ModerationService
 
 logger = logging.getLogger(__name__)
@@ -48,7 +51,7 @@ async def claim_event(connection, event_id: UUID) -> bool:
     return inserted is not None
 
 
-async def process_event(pool, event: dict) -> None:
+async def process_event(pool, event: dict, cache) -> None:
     try:
         job = Event.model_validate(event)
     except ValidationError as error:
@@ -69,21 +72,23 @@ async def process_event(pool, event: dict) -> None:
             ad = await ItemRepository(connection).get_for_prediction(job.item_id)
             if ad is None:
                 raise PermanentModerationError("Объявление не найдено")
+            await moderation.model_delay()
             result = ModerationService.has_violation(ad)
             await connection.execute(
                 "UPDATE moderation_results SET status = 'completed', "
                 "is_violation = $2, processed_at = now() WHERE id = $1",
                 job.task_id, result,
             )
+            await cache.delete(task_key(job.task_id))
     except (asyncpg.PostgresConnectionError, asyncpg.CannotConnectNowError, asyncpg.InterfaceError,
             asyncpg.SerializationError, asyncpg.DeadlockDetectedError, OSError, TimeoutError) as error:
         raise TemporaryModerationError(str(error)) from error
 
 
-async def handle_with_retry(pool, event: dict) -> None:
+async def handle_with_retry(pool, event: dict, cache) -> None:
     for attempt in range(3):
         try:
-            await process_event(pool, event)
+            await process_event(pool, event, cache)
             return
         except PermanentModerationError as error:
             error.attempts = attempt + 1
@@ -95,7 +100,7 @@ async def handle_with_retry(pool, event: dict) -> None:
             await asyncio.sleep(backoff_delay(attempt))
 
 
-async def handle_message(pool, producer, record) -> None:
+async def handle_message(pool, producer, record, cache) -> None:
     # Для битого JSON в DLQ сохраняем исходный текст сообщения.
     raw = record.value or b""
     message = raw.decode("utf-8", errors="replace")
@@ -104,7 +109,7 @@ async def handle_message(pool, producer, record) -> None:
             message = json.loads(raw)
         except (ValueError, UnicodeDecodeError) as error:
             raise PermanentModerationError("Некорректный JSON") from error
-        await handle_with_retry(pool, message)
+        await handle_with_retry(pool, message, cache)
         return
     except (TemporaryModerationError, PermanentModerationError) as error:
         failure = {
@@ -124,22 +129,24 @@ async def handle_message(pool, producer, record) -> None:
                 return
             task_id = message.get("task_id")
             if type(task_id) is int and 0 < task_id <= 2_147_483_647:
-                await connection.execute(
+                changed = await connection.fetchval(
                     "UPDATE moderation_results SET status = 'failed', error_message = $2, "
-                    "processed_at = now() WHERE id = $1 AND status = 'pending'",
+                    "processed_at = now() WHERE id = $1 AND status = 'pending' RETURNING id",
                     task_id, failure["error_message"],
                 )
+                if changed is not None:
+                    await cache.delete(task_key(task_id))
         await producer.send_and_wait(
             DLQ, value=json.dumps(failure, ensure_ascii=False).encode(), key=record.key,
         )
 
 
-async def consume(pool, consumer, producer, stop: asyncio.Event) -> None:
+async def consume(pool, consumer, producer, stop: asyncio.Event, cache) -> None:
     while not stop.is_set():
         batches = await consumer.getmany(timeout_ms=500, max_records=1)
         for records in batches.values():
             for record in records:
-                await handle_message(pool, producer, record)
+                await handle_message(pool, producer, record, cache)
                 partition = TopicPartition(record.topic, record.partition)
                 await consumer.commit({partition: record.offset + 1})
 
@@ -158,9 +165,12 @@ async def main():
         try:
             await producer.start()
             await consumer.start()
-            async with asyncpg.create_pool(get_database_url(), min_size=0, max_size=1) as pool:
-                await consume(pool, consumer, producer, stop)
-        except (KafkaError, asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError) as error:
+            async with (
+                asyncpg.create_pool(get_database_url(), min_size=0, max_size=1) as pool,
+                open_cache() as cache,
+            ):
+                await consume(pool, consumer, producer, stop, cache)
+        except (KafkaError, RedisError, asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError) as error:
             logger.warning("Связь с хранилищем или брокером прервана: %s", error)
         finally:
             await consumer.stop()

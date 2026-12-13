@@ -1,5 +1,12 @@
+import asyncio
+import random
+
 from repositories.advertisements import AdvertisementRepository
 from schemas import Advertisement
+
+
+async def model_delay() -> None:
+    await asyncio.sleep(random.uniform(0.1, 6.0))
 
 
 class ModerationService:

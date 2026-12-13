@@ -5,10 +5,8 @@ from uuid import uuid4
 
 import asyncpg
 import pytest
-from httpx import ASGITransport, AsyncClient
 
-from database import get_connection, get_database_url
-from main import app
+from database import get_database_url
 from repositories.postgres import ItemRepository, UserRepository
 
 
@@ -44,16 +42,6 @@ def pool(connection):
             yield connection
 
     return TestPool()
-
-
-@pytest.fixture
-async def client(connection, monkeypatch):
-    async def test_connection():
-        return connection
-
-    monkeypatch.setitem(app.dependency_overrides, get_connection, test_connection)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
-        yield http
 
 
 @pytest.fixture

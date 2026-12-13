@@ -15,6 +15,7 @@ from jobs.outbox_cleanup import cleanup
 pytestmark = pytest.mark.anyio
 
 
+@pytest.mark.integration
 async def test_queue_age_and_failure_window(connection, client, item_id):
     for _ in range(4):
         response = await client.post("/async_predict", json={"item_id": item_id})
@@ -47,6 +48,7 @@ async def test_queue_age_and_failure_window(connection, client, item_id):
     assert report["failed_last_hour"] == 1
 
 
+@pytest.mark.integration
 async def test_empty_queues_do_not_alert(connection):
     report = await monitor.collect(connection)
     assert report["ok"] and not report["alert"]
@@ -75,6 +77,7 @@ async def test_monitor_skips_if_another_process_holds_lock(tmp_path, monkeypatch
     assert not log.exists() or not log.read_text()
 
 
+@pytest.mark.integration
 async def test_cleanup_retains_recent_and_unpublished_events(connection, client, item_id):
     for _ in range(3):
         response = await client.post("/async_predict", json={"item_id": item_id})
@@ -98,6 +101,7 @@ async def test_cleanup_retains_recent_and_unpublished_events(connection, client,
     assert [r["event_id"] for r in await connection.fetch("SELECT event_id FROM processed_events")] == [recent_id]
 
 
+@pytest.mark.integration
 async def test_cleanup_skips_while_another_session_owns_lock(connection, monkeypatch):
     lock_key = uuid4().int % (2**63 - 1)
     monkeypatch.setattr(outbox_cleanup, "CLEANUP_LOCK", lock_key)

@@ -8,7 +8,7 @@ import pytest
 from services import audit
 
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.anyio, pytest.mark.integration, pytest.mark.usefixtures("fast_model")]
 
 
 async def test_new_task_and_outbox(client, connection, item_id):

@@ -36,15 +36,15 @@ class ItemRepository:
             seller_id, name, description, category, images_qty,
         )
 
-    async def get_for_prediction(self, item_id: int) -> Advertisement | None:
+    async def get_for_prediction(self, item_id: int, *, lock: bool = False) -> Advertisement | None:
         row = await self._connection.fetchrow(
             """
             SELECT a.id AS item_id, a.seller_id, u.is_verified AS is_verified_seller,
                    a.name, a.description, a.category, a.images_qty
             FROM advertisements AS a
             JOIN users AS u ON u.id = a.seller_id
-            WHERE a.id = $1
-            """,
+            WHERE a.id = $1 AND NOT a.is_closed
+            """ + (" FOR SHARE OF a" if lock else ""),
             item_id,
         )
         return Advertisement(**dict(row)) if row is not None else None
