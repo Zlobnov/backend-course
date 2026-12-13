@@ -1,0 +1,2 @@
+*/5 * * * * cd /opt/backend-course && /opt/backend-course/.venv/bin/python -m jobs.moderation_monitor >> /opt/backend-course/logs/cron.log 2>&1
+5 2 * * * cd /opt/backend-course && /opt/backend-course/.venv/bin/python -m jobs.outbox_cleanup >> /opt/backend-course/logs/cron.log 2>&1

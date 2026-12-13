@@ -11,3 +11,7 @@ class Advertisement(BaseModel):
     description: str
     category: int
     images_qty: int = Field(ge=0)
+
+
+class ModerationRequest(BaseModel):
+    item_id: int = Field(strict=True, gt=0, le=2_147_483_647)

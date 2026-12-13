@@ -121,3 +121,64 @@ SQL
 ```bash
 curl -X POST 'http://127.0.0.1:8000/simple_predict?item_id=1'
 ```
+
+## Фоновая модерация
+
+Из корня проекта в активированном окружении выполните:
+
+```bash
+pip install -r requirements-dev.txt
+docker compose up -d --wait
+sh docker/redpanda/create_topics.sh
+pgmigrate -d db -t latest migrate
+```
+
+Запустите три процесса в отдельных терминалах с тем же окружением:
+
+```bash
+fastapi dev main.py
+python -m jobs.outbox_relay
+python -m jobs.moderation_worker
+```
+
+Для объявления из примера выше отправьте `POST /async_predict`:
+
+```bash
+curl -X POST http://127.0.0.1:8000/async_predict \
+  -H 'Content-Type: application/json' -d '{"item_id":1}'
+```
+
+Ответ содержит `task_id` и статус `pending`. Подставьте этот идентификатор в
+`GET /moderation_result/{task_id}`. При статусе `completed` в поле
+`is_violation` появится результат. При `failed` причина будет в `error_message`.
+Если Kafka временно недоступна, событие остаётся в PostgreSQL. Relay отправит
+его после восстановления связи. Если relay успел отправить событие и упал до
+фиксации транзакции, воркер распознает повтор по `event_id`.
+
+Аудит синхронных ответов пишется в `logs/predictions.jsonl`. После ответа
+задача записи живёт в памяти FastAPI и при перезапуске может потеряться.
+Поэтому для фоновой модерации задача и событие outbox сохраняются в одной транзакции.
+
+### Партиции
+
+Для трёх обработчиков запустите ещё две копии `python -m jobs.moderation_worker`.
+Все они входят в группу `moderation-worker`. В [Redpanda Console](http://localhost:8080)
+откройте Consumer Groups и выберите эту группу.
+
+![Распределение трёх партиций moderation.requests по участникам группы](docs/consumer-group.jpg)
+
+Ключ Kafka — строковый `item_id`. При неизменном числе партиций события одного
+объявления попадают в одну партицию. Relay публикует их по порядку. Внутри
+группы каждую партицию читает только один воркер. Он заканчивает обработку
+или отправляет событие в DLQ до перехода к следующему смещению.
+
+### Cron
+
+Монитор раз в пять минут записывает размеры очередей и возраст старейших задач
+в `logs/moderation_monitor.log`. Поле `alert` становится истинным, когда задача
+ждёт больше десяти минут. Второй экземпляр пропускает запуск, если первый
+ещё держит блокировку. Ночная очистка удаляет отправленные события старше
+суток и отметки об обработке старше недели под advisory lock PostgreSQL.
+
+Перед установкой строк из `jobs/crontab.example` замените `/opt/backend-course`
+на полный путь к своему проекту и создайте каталог логов командой `mkdir -p logs`.
