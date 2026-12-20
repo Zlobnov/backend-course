@@ -4,6 +4,7 @@ from uuid import uuid4
 import asyncpg
 
 from jobs.kafka import REQUESTS
+from services.tracing import trace_id
 
 
 class TaskRepository:
@@ -28,8 +29,9 @@ class TaskRepository:
                 "item_id": item_id, "created_at": task["created_at"].isoformat(),
             }
             await self.connection.execute(
-                "INSERT INTO outbox (event_id, topic, key, payload) VALUES ($1, $2, $3, $4)",
-                event_id, REQUESTS, str(item_id), json.dumps(payload),
+                "INSERT INTO outbox (event_id, topic, key, payload, trace_id) "
+                "VALUES ($1, $2, $3, $4, $5)",
+                event_id, REQUESTS, str(item_id), json.dumps(payload), trace_id.get(),
             )
             return task["id"]
 

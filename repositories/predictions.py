@@ -28,12 +28,18 @@ class PredictionRepository:
         cached = await self.cache.get(key)
         if cached is not None:
             return cached
+        async with self.connect() as conn:
+            ad = await ItemRepository(conn).get_for_prediction(item_id)
+        if ad is None:
+            return None
+
+        result = await moderation.run_model(lambda: moderation.ModerationService.has_violation(ad))
+
+        # /close мог выполниться, пока работала модель. Проверяем ещё раз
+        # под блокировкой, чтобы не записать результат после удаления ключа.
         async with self.connect() as conn, conn.transaction():
-            ad = await ItemRepository(conn).get_for_prediction(item_id, lock=True)
-            if ad is None:
+            if await ItemRepository(conn).get_for_prediction(item_id, lock=True) is None:
                 return None
-            await moderation.model_delay()
-            result = moderation.ModerationService.has_violation(ad)
             await self.cache.set(key, result)
             return result
 

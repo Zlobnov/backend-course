@@ -38,7 +38,7 @@ async def connection():
 def pool(connection):
     class TestPool:
         @asynccontextmanager
-        async def acquire(self):
+        async def acquire(self, *, timeout=None):
             yield connection
 
     return TestPool()

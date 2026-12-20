@@ -1,18 +1,26 @@
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID
 
 import pytest
 from aiokafka import TopicPartition
+from prometheus_client import REGISTRY
 
 from jobs import moderation_worker as worker
-from jobs.outbox_relay import publish_one
+from jobs.outbox_relay import publish_one, update_metrics
+from services import moderation
 from services.moderation import ModerationService
+from services.tracing import trace_id
 
 
 pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("fast_model")]
+
+
+def sample(name, **labels):
+    return REGISTRY.get_sample_value(name, labels)
 
 
 @pytest.fixture
@@ -26,7 +34,14 @@ def record(event):
 @pytest.mark.integration
 async def test_relay_sends_only_unpublished_events(connection, event):
     producer = AsyncMock()
+    await connection.execute("UPDATE outbox SET created_at = now() - interval '30 seconds'")
+    await update_metrics(connection)
+    count = sample("outbox_unpublished")
+    age = sample("outbox_oldest_unpublished_age_seconds")
     assert await publish_one(connection, producer)
+    await update_metrics(connection)
+    assert count - sample("outbox_unpublished") == 1
+    assert age - sample("outbox_oldest_unpublished_age_seconds") == pytest.approx(30)
     args = producer.send_and_wait.await_args
     assert args.args[0] == "moderation.requests"
     assert args.kwargs["key"] == str(event["item_id"]).encode()
@@ -34,6 +49,34 @@ async def test_relay_sends_only_unpublished_events(connection, event):
     assert await connection.fetchval("SELECT published_at IS NOT NULL FROM outbox")
     assert not await publish_one(connection, producer)
     producer.send_and_wait.assert_awaited_once()
+
+
+@pytest.mark.integration
+async def test_trace_passes_through_outbox_and_kafka(
+    client, item_id, connection, pool, stub_cache, monkeypatch
+):
+    outer = trace_id.get()
+    response = await client.post(
+        "/async_predict", json={"item_id": item_id}, headers={"X-Request-ID": "test-trace"}
+    )
+    assert response.headers["X-Request-ID"] == "test-trace"
+    assert await connection.fetchval("SELECT trace_id FROM outbox") == "test-trace"
+    assert trace_id.get() == outer
+    producer = AsyncMock()
+    assert await publish_one(connection, producer)
+    args = producer.send_and_wait.await_args.kwargs
+    assert args["headers"] == [("trace_id", b"test-trace")]
+    assert trace_id.get() == outer
+
+    async def predict(callback, *, sync):
+        assert not sync
+        assert trace_id.get() == "test-trace"
+        return callback()
+
+    monkeypatch.setattr(moderation, "run_model", predict)
+    message = SimpleNamespace(topic="moderation.requests", partition=0, offset=0, **args)
+    await worker.handle_message(pool, producer, message, stub_cache)
+    assert trace_id.get() == outer
 
 
 @pytest.mark.integration
@@ -48,11 +91,17 @@ async def test_publish_failure_leaves_event_for_retry(connection, event):
 
 
 @pytest.mark.integration
-async def test_duplicate_event_runs_prediction_once(stub_cache, pool, event, connection, monkeypatch):
+async def test_duplicate_event_runs_prediction_once(stub_cache, pool, event, connection, monkeypatch, record):
     predict = Mock(wraps=ModerationService.has_violation)
     monkeypatch.setattr(ModerationService, "has_violation", predict)
-    await worker.process_event(pool, event, stub_cache)
-    await worker.process_event(pool, event, stub_cache)
+    completed = sample("moderation_messages_total", status="completed")
+    duplicates = sample("moderation_messages_total", status="duplicate")
+    timings = sample("moderation_task_e2e_seconds_count")
+    await worker.handle_message(pool, AsyncMock(), record, stub_cache)
+    await worker.handle_message(pool, AsyncMock(), record, stub_cache)
+    assert sample("moderation_messages_total", status="completed") - completed == 1
+    assert sample("moderation_messages_total", status="duplicate") - duplicates == 1
+    assert sample("moderation_task_e2e_seconds_count") - timings == 1
     predict.assert_called_once()
     assert await connection.fetchval("SELECT event_id FROM processed_events") == UUID(event["event_id"])
     row = await connection.fetchrow("SELECT status, is_violation, processed_at FROM moderation_results")
@@ -76,10 +125,47 @@ async def test_temporary_failures_then_success(stub_cache, pool, event, record, 
     producer = AsyncMock()
     monkeypatch.setattr(worker, "process_event", unstable_process)
     monkeypatch.setattr(worker.asyncio, "sleep", sleep)
+    before = sample("moderation_retries_total")
     await worker.handle_message(pool, producer, record, stub_cache)
+    assert sample("moderation_retries_total") - before == 2
     assert calls == 3 and sleep.await_count == 2
     producer.send_and_wait.assert_not_awaited()
     assert await connection.fetchval("SELECT status FROM moderation_results") == "completed"
+
+
+@pytest.mark.parametrize("failure", [TimeoutError, moderation.ModelError])
+async def test_worker_retries_model_without_holding_connection(stub_cache, monkeypatch, failure):
+    task = {
+        "event_id": "d95d8540-a676-43d9-a317-287c02feba07",
+        "item_id": 1, "task_id": 1, "created_at": "2026-12-01T10:00:00Z",
+    }
+    connection = AsyncMock()
+    connection.fetchval.return_value = False
+    connection.fetchrow.return_value = {"item_id": 1, "status": "pending"}
+    busy = False
+
+    @asynccontextmanager
+    async def acquire(*, timeout):
+        nonlocal busy
+        busy = True
+        try:
+            yield connection
+        finally:
+            busy = False
+
+    async def fail_model():
+        assert not busy
+        raise failure()
+
+    monkeypatch.setattr(worker.ItemRepository, "get_for_prediction", AsyncMock())
+    monkeypatch.setattr(moderation, "model_delay", fail_model)
+    monkeypatch.setattr(worker, "backoff_delay", lambda attempt: 0)
+    before = sample("moderation_retries_total")
+    with pytest.raises(worker.TemporaryModerationError) as error:
+        await worker.handle_with_retry(SimpleNamespace(acquire=acquire), task, stub_cache)
+    assert error.value.attempts == 3
+    assert isinstance(error.value.__cause__, failure)
+    assert sample("moderation_retries_total") - before == 2
 
 
 @pytest.mark.parametrize(("error_class", "attempts"), [(worker.TemporaryModerationError, 3),
@@ -91,7 +177,13 @@ async def test_failed_task_moves_to_dlq(stub_cache, pool, event, record, connect
     monkeypatch.setattr(worker, "process_event", process)
     monkeypatch.setattr(worker.asyncio, "sleep", sleep)
     producer = AsyncMock()
+    retries = sample("moderation_retries_total")
+    dlq = sample("moderation_dlq_total")
+    failed = sample("moderation_messages_total", status="failed")
     await worker.handle_message(pool, producer, record, stub_cache)
+    assert sample("moderation_retries_total") - retries == attempts - 1
+    assert sample("moderation_dlq_total") - dlq == 1
+    assert sample("moderation_messages_total", status="failed") - failed == 1
     assert process.await_count == attempts
     assert sleep.await_count == attempts - 1
     producer.send_and_wait.assert_awaited_once()
@@ -117,8 +209,10 @@ async def test_dlq_outage_leaves_offset_and_task_for_redelivery(stub_cache, pool
     consumer, producer = AsyncMock(), AsyncMock()
     consumer.getmany.return_value = {partition: [record]}
     producer.send_and_wait.side_effect = TimeoutError("DLQ offline")
+    dlq = sample("moderation_dlq_total")
     with pytest.raises(TimeoutError):
         await worker.consume(pool, consumer, producer, asyncio.Event(), stub_cache)
+    assert sample("moderation_dlq_total") - dlq == 0
     consumer.commit.assert_not_awaited()
     assert await connection.fetchval("SELECT status FROM moderation_results") == "pending"
     assert await connection.fetchval("SELECT count(*) FROM processed_events") == 0
@@ -130,6 +224,7 @@ async def test_dlq_outage_leaves_offset_and_task_for_redelivery(stub_cache, pool
     assert failure["error_type"] == "PermanentModerationError" and failure["attempts"] == 1
     await worker.handle_message(pool, producer, record, stub_cache)
     assert producer.send_and_wait.await_count == 2  # Failed publish, successful retry, then duplicate.
+    assert sample("moderation_dlq_total") - dlq == 1
 
 
 async def test_shutdown_commits_in_flight_message_before_exit(stub_cache, monkeypatch):

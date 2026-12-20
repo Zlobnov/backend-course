@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import os
 import random
 import signal
 from datetime import datetime, timezone
@@ -9,6 +10,7 @@ from uuid import UUID
 import asyncpg
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, TopicPartition
 from aiokafka.errors import KafkaError
+from prometheus_client import Counter, Histogram, start_http_server
 from pydantic import AwareDatetime, BaseModel, Field, ValidationError
 from redis.exceptions import RedisError
 
@@ -18,8 +20,20 @@ from repositories.cache import open_cache, task_key
 from repositories.postgres import ItemRepository
 from services import moderation
 from services.moderation import ModerationService
+from services.tracing import configure_logging, trace_scope
 
 logger = logging.getLogger(__name__)
+
+messages = Counter("moderation_messages_total", "Final outcome per message", ["status"])
+for status in ("completed", "duplicate", "failed"):
+    messages.labels(status=status)
+retries = Counter("moderation_retries_total", "Retries after a temporary failure")
+dlq = Counter("moderation_dlq_total", "Messages published to the dead letter queue")
+# Сюда входят ожидание в очереди, до трёх вызовов модели и паузы между ними.
+task_e2e = Histogram(
+    "moderation_task_e2e_seconds", "Seconds from task creation to final status",
+    buckets=(0.1, 0.25, 0.5, 1, 2, 3, 5, 10, 15, 30, 60, 120, 300, 600),
+)
 
 
 class TemporaryModerationError(Exception):
@@ -51,45 +65,63 @@ async def claim_event(connection, event_id: UUID) -> bool:
     return inserted is not None
 
 
-async def process_event(pool, event: dict, cache) -> None:
+async def process_event(pool, event: dict, cache) -> str:
     try:
         job = Event.model_validate(event)
     except ValidationError as error:
         raise PermanentModerationError(str(error)) from error
 
     try:
-        async with pool.acquire() as connection, connection.transaction():
-            if not await claim_event(connection, job.event_id):
-                return
+        async with pool.acquire(timeout=1) as connection:
+            if await connection.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM processed_events WHERE event_id = $1)", job.event_id
+            ):
+                return "duplicate"
             task = await connection.fetchrow(
-                "SELECT item_id, status FROM moderation_results WHERE id = $1 FOR UPDATE",
+                "SELECT item_id, status FROM moderation_results WHERE id = $1",
                 job.task_id,
             )
             if task is None or task["item_id"] != job.item_id:
                 raise PermanentModerationError("Задача или объявление не найдены")
             if task["status"] != "pending":
-                return
+                return "duplicate"
             ad = await ItemRepository(connection).get_for_prediction(job.item_id)
             if ad is None:
                 raise PermanentModerationError("Объявление не найдено")
-            await moderation.model_delay()
-            result = ModerationService.has_violation(ad)
-            await connection.execute(
+
+        result = await moderation.run_model(lambda: ModerationService.has_violation(ad), sync=False)
+
+        # Пока работала модель, другой воркер мог завершить задачу, а /close — удалить её.
+        async with pool.acquire(timeout=1) as connection, connection.transaction():
+            if not await claim_event(connection, job.event_id):
+                return "duplicate"
+            elapsed = await connection.fetchval(
                 "UPDATE moderation_results SET status = 'completed', "
-                "is_violation = $2, processed_at = now() WHERE id = $1",
-                job.task_id, result,
+                "is_violation = $2, processed_at = clock_timestamp() "
+                "WHERE id = $1 AND status = 'pending' AND item_id = $3 "
+                "RETURNING extract(epoch FROM processed_at - created_at)::float8",
+                job.task_id, result, job.item_id,
             )
+            if elapsed is None:
+                if await connection.fetchval(
+                    "SELECT 1 FROM moderation_results WHERE id = $1 AND item_id = $2",
+                    job.task_id, job.item_id,
+                ):
+                    return "duplicate"
+                raise PermanentModerationError("Задача или объявление не найдены")
             await cache.delete(task_key(job.task_id))
+        task_e2e.observe(elapsed)
+        return "completed"
     except (asyncpg.PostgresConnectionError, asyncpg.CannotConnectNowError, asyncpg.InterfaceError,
-            asyncpg.SerializationError, asyncpg.DeadlockDetectedError, OSError, TimeoutError) as error:
-        raise TemporaryModerationError(str(error)) from error
+            asyncpg.SerializationError, asyncpg.DeadlockDetectedError, OSError, TimeoutError,
+            moderation.ModelError) as error:
+        raise TemporaryModerationError(str(error) or type(error).__name__) from error
 
 
-async def handle_with_retry(pool, event: dict, cache) -> None:
+async def handle_with_retry(pool, event: dict, cache) -> str:
     for attempt in range(3):
         try:
-            await process_event(pool, event, cache)
-            return
+            return await process_event(pool, event, cache)
         except PermanentModerationError as error:
             error.attempts = attempt + 1
             raise
@@ -98,9 +130,20 @@ async def handle_with_retry(pool, event: dict, cache) -> None:
             if attempt == 2:
                 raise
             await asyncio.sleep(backoff_delay(attempt))
+            retries.inc()
 
 
 async def handle_message(pool, producer, record, cache) -> None:
+    headers = dict(getattr(record, "headers", ()) or ())
+    request_id = headers.get("trace_id") or b"-"
+    with trace_scope(request_id.decode(errors="replace")):
+        status = await process_message(pool, producer, record, cache)
+        messages.labels(status=status).inc()
+        logger.info("Воркер обработал сообщение %s:%s, статус %s",
+                    record.partition, record.offset, status)
+
+
+async def process_message(pool, producer, record, cache) -> str:
     # Для битого JSON в DLQ сохраняем исходный текст сообщения.
     raw = record.value or b""
     message = raw.decode("utf-8", errors="replace")
@@ -109,8 +152,7 @@ async def handle_message(pool, producer, record, cache) -> None:
             message = json.loads(raw)
         except (ValueError, UnicodeDecodeError) as error:
             raise PermanentModerationError("Некорректный JSON") from error
-        await handle_with_retry(pool, message, cache)
-        return
+        return await handle_with_retry(pool, message, cache)
     except (TemporaryModerationError, PermanentModerationError) as error:
         failure = {
             "message": message, "error_type": type(error).__name__, "error_message": str(error),
@@ -119,26 +161,33 @@ async def handle_message(pool, producer, record, cache) -> None:
         }
 
     # При недоступной БД или DLQ исключение прервёт цикл до коммита offset.
-    async with pool.acquire() as connection, connection.transaction():
+    elapsed = None
+    async with pool.acquire(timeout=1) as connection, connection.transaction():
         if isinstance(message, dict):
             try:
                 event_id = UUID(str(message.get("event_id")))
             except ValueError:
                 event_id = None
             if event_id is not None and not await claim_event(connection, event_id):
-                return
+                return "duplicate"
             task_id = message.get("task_id")
             if type(task_id) is int and 0 < task_id <= 2_147_483_647:
-                changed = await connection.fetchval(
+                elapsed = await connection.fetchval(
                     "UPDATE moderation_results SET status = 'failed', error_message = $2, "
-                    "processed_at = now() WHERE id = $1 AND status = 'pending' RETURNING id",
+                    "processed_at = clock_timestamp() WHERE id = $1 AND status = 'pending' "
+                    "RETURNING extract(epoch FROM processed_at - created_at)::float8",
                     task_id, failure["error_message"],
                 )
-                if changed is not None:
+                if elapsed is not None:
                     await cache.delete(task_key(task_id))
         await producer.send_and_wait(
             DLQ, value=json.dumps(failure, ensure_ascii=False).encode(), key=record.key,
+            headers=getattr(record, "headers", ()),
         )
+        dlq.inc()
+    if elapsed is not None:
+        task_e2e.observe(elapsed)
+    return "failed"
 
 
 async def consume(pool, consumer, producer, stop: asyncio.Event, cache) -> None:
@@ -152,6 +201,7 @@ async def consume(pool, consumer, producer, stop: asyncio.Event, cache) -> None:
 
 
 async def main():
+    start_http_server(int(os.getenv("WORKER_METRICS_PORT", "8001")))
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -183,5 +233,5 @@ async def main():
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
+    configure_logging()
     asyncio.run(main())

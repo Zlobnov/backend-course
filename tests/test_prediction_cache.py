@@ -118,7 +118,7 @@ async def item(connection, real_cache):
 @pytest.fixture
 def pool(connection):
     @asynccontextmanager
-    async def acquire():
+    async def acquire(*, timeout=None):
         yield connection
 
     return SimpleNamespace(acquire=acquire)

@@ -1,0 +1,22 @@
+groups:
+  - name: moderation
+    rules:
+      - alert: SimplePredictErrorBudgetBurn
+        # При SLO 99,5% допустимо 0,5% ошибок. Для burn rate 14,4 порог равен 7,2%.
+        expr: |
+          (
+            sum(rate(http_requests_total{job="api",path="/simple_predict",status=~"5.."}[1h]))
+            / sum(rate(http_requests_total{job="api",path="/simple_predict"}[1h]))
+            > 14.4 * 0.005
+          )
+          and
+          (
+            sum(rate(http_requests_total{job="api",path="/simple_predict",status=~"5.."}[5m]))
+            / sum(rate(http_requests_total{job="api",path="/simple_predict"}[5m]))
+            > 14.4 * 0.005
+          )
+        labels:
+          severity: critical
+        annotations:
+          summary: "Доля 5xx на /simple_predict превысила 7,2% за час и за 5 минут"
+          description: "За час доля ошибок составила {{ $value | humanizePercentage }}. Проверьте таймауты модели, отказы при перегрузке и доступность PostgreSQL."

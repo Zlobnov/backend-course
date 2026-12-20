@@ -2,11 +2,10 @@ import logging
 from typing import Annotated
 
 import asyncpg
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Query, Request
 
 from database import get_connection, open_connection
 from repositories.advertisements import AdvertisementRepository
-from repositories.cache import ResultCache, open_cache
 from repositories.predictions import PredictionRepository
 from repositories.tasks import TaskRepository
 from schemas import Advertisement, ModerationRequest
@@ -23,13 +22,9 @@ def get_moderation_service() -> ModerationService:
     return ModerationService(repository)
 
 
-async def get_cache():
-    async with open_cache() as cache:
-        yield cache
-
-
-def get_prediction_repository(cache: Annotated[ResultCache, Depends(get_cache)]):
-    return PredictionRepository(cache, open_connection)
+async def get_prediction_repository(request: Request):
+    state = request.app.state
+    return PredictionRepository(state.cache, lambda: open_connection(state.pool))
 
 
 @router.post(
@@ -37,6 +32,7 @@ def get_prediction_repository(cache: Annotated[ResultCache, Depends(get_cache)])
     response_model=bool,
     responses={
         400: {"description": "Некорректный запрос"},
+        503: {"description": "Модель недоступна"},
         500: {"description": "Ошибка при проверке объявления"},
     },
 )
@@ -46,10 +42,11 @@ async def predict(
     service: Annotated[ModerationService, Depends(get_moderation_service)],
 ) -> bool:
     try:
-        await moderation.model_delay()
-        result = service.predict(advertisement)
+        result = await moderation.run_model(lambda: service.predict(advertisement))
         background_tasks.add_task(audit_prediction, advertisement.item_id, result, "/predict")
         return result
+    except (moderation.ModelBusy, moderation.ModelError, moderation.ModelTimeout):
+        raise
     except Exception:
         logger.exception("Ошибка при проверке объявления")
         raise HTTPException(status_code=500, detail="Internal server error") from None
@@ -60,6 +57,7 @@ async def predict(
     response_model=bool,
     responses={
         400: {"description": "Некорректный идентификатор"},
+        503: {"description": "Модель или БД недоступна"},
         404: {"description": "Объявление не найдено"},
     },
 )
