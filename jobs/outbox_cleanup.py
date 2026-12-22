@@ -1,10 +1,14 @@
 import asyncio
+import logging
+from uuid import uuid4
 
 import asyncpg
 
 from database import get_database_url
+from services.tracing import configure_logging, trace_scope
 
 CLEANUP_LOCK = 651208
+logger = logging.getLogger(__name__)
 
 
 async def cleanup(connection) -> bool:
@@ -26,10 +30,15 @@ async def cleanup(connection) -> bool:
 async def main():
     connection = await asyncpg.connect(get_database_url())
     try:
-        await cleanup(connection)
+        if await cleanup(connection):
+            logger.info("Очистка outbox и processed_events завершена")
+        else:
+            logger.info("Очистка пропущена, блокировка занята")
     finally:
         await connection.close()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    configure_logging()
+    with trace_scope(uuid4().hex):
+        asyncio.run(main())

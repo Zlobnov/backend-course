@@ -16,8 +16,10 @@ from redis.exceptions import RedisError
 
 from database import get_database_url
 from jobs.kafka import BROKERS, DLQ, REQUESTS
-from repositories.cache import open_cache, task_key
+from repositories.cache import open_cache
 from repositories.postgres import ItemRepository
+from repositories.predictions import PredictionRepository
+from repositories.tasks import TaskRepository
 from services import moderation
 from services.moderation import ModerationService
 from services.tracing import configure_logging, trace_scope
@@ -55,16 +57,6 @@ def backoff_delay(attempt: int, base=0.25, max_delay=8.0, jitter=0.1) -> float:
     return min(base * 2 ** attempt, max_delay) + random.uniform(0, jitter)
 
 
-async def claim_event(connection, event_id: UUID) -> bool:
-    inserted = await connection.fetchval(
-        "INSERT INTO processed_events (event_id) VALUES ($1) "
-        "ON CONFLICT DO NOTHING RETURNING event_id", event_id,
-    )
-    if inserted is None:
-        logger.info("Повтор события %s, пропускаю", event_id)
-    return inserted is not None
-
-
 async def process_event(pool, event: dict, cache) -> str:
     try:
         job = Event.model_validate(event)
@@ -73,14 +65,10 @@ async def process_event(pool, event: dict, cache) -> str:
 
     try:
         async with pool.acquire(timeout=1) as connection:
-            if await connection.fetchval(
-                "SELECT EXISTS(SELECT 1 FROM processed_events WHERE event_id = $1)", job.event_id
-            ):
+            tasks = TaskRepository(connection)
+            if await tasks.is_processed(job.event_id):
                 return "duplicate"
-            task = await connection.fetchrow(
-                "SELECT item_id, status FROM moderation_results WHERE id = $1",
-                job.task_id,
-            )
+            task = await tasks.get_for_worker(job.task_id)
             if task is None or task["item_id"] != job.item_id:
                 raise PermanentModerationError("Задача или объявление не найдены")
             if task["status"] != "pending":
@@ -92,24 +80,17 @@ async def process_event(pool, event: dict, cache) -> str:
         result = await moderation.run_model(lambda: ModerationService.has_violation(ad), sync=False)
 
         # Пока работала модель, другой воркер мог завершить задачу, а /close — удалить её.
-        async with pool.acquire(timeout=1) as connection, connection.transaction():
-            if not await claim_event(connection, job.event_id):
+        predictions = PredictionRepository(cache, lambda: pool.acquire(timeout=1))
+        async with predictions.task_transaction() as tasks:
+            if not await tasks.claim_event(job.event_id):
+                logger.info("Повтор события %s, пропускаю", job.event_id)
                 return "duplicate"
-            elapsed = await connection.fetchval(
-                "UPDATE moderation_results SET status = 'completed', "
-                "is_violation = $2, processed_at = clock_timestamp() "
-                "WHERE id = $1 AND status = 'pending' AND item_id = $3 "
-                "RETURNING extract(epoch FROM processed_at - created_at)::float8",
-                job.task_id, result, job.item_id,
-            )
+            elapsed = await predictions.complete_task(tasks, job.task_id, job.item_id, result)
             if elapsed is None:
-                if await connection.fetchval(
-                    "SELECT 1 FROM moderation_results WHERE id = $1 AND item_id = $2",
-                    job.task_id, job.item_id,
-                ):
+                task = await tasks.get_for_worker(job.task_id)
+                if task is not None and task["item_id"] == job.item_id:
                     return "duplicate"
                 raise PermanentModerationError("Задача или объявление не найдены")
-            await cache.delete(task_key(job.task_id))
         task_e2e.observe(elapsed)
         return "completed"
     except (asyncpg.PostgresConnectionError, asyncpg.CannotConnectNowError, asyncpg.InterfaceError,
@@ -162,24 +143,19 @@ async def process_message(pool, producer, record, cache) -> str:
 
     # При недоступной БД или DLQ исключение прервёт цикл до коммита offset.
     elapsed = None
-    async with pool.acquire(timeout=1) as connection, connection.transaction():
+    predictions = PredictionRepository(cache, lambda: pool.acquire(timeout=1))
+    async with predictions.task_transaction() as tasks:
         if isinstance(message, dict):
             try:
                 event_id = UUID(str(message.get("event_id")))
             except ValueError:
                 event_id = None
-            if event_id is not None and not await claim_event(connection, event_id):
+            if event_id is not None and not await tasks.claim_event(event_id):
+                logger.info("Повтор события %s, пропускаю", event_id)
                 return "duplicate"
             task_id = message.get("task_id")
             if type(task_id) is int and 0 < task_id <= 2_147_483_647:
-                elapsed = await connection.fetchval(
-                    "UPDATE moderation_results SET status = 'failed', error_message = $2, "
-                    "processed_at = clock_timestamp() WHERE id = $1 AND status = 'pending' "
-                    "RETURNING extract(epoch FROM processed_at - created_at)::float8",
-                    task_id, failure["error_message"],
-                )
-                if elapsed is not None:
-                    await cache.delete(task_key(task_id))
+                elapsed = await predictions.fail_task(tasks, task_id, failure["error_message"])
         await producer.send_and_wait(
             DLQ, value=json.dumps(failure, ensure_ascii=False).encode(), key=record.key,
             headers=getattr(record, "headers", ()),

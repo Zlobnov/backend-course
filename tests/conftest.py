@@ -20,7 +20,8 @@ def fast_model(monkeypatch):
 @pytest.fixture
 def stub_cache():
     cache = AsyncMock(spec=ResultCache)
-    cache.get.return_value = None
+    cache.get_task.return_value = None
+    cache.get_item.return_value = None
     return cache
 
 

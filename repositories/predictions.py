@@ -1,4 +1,6 @@
-from repositories.cache import ResultCache, item_key, task_key
+from contextlib import asynccontextmanager
+
+from repositories.cache import ResultCache
 from repositories.postgres import ItemRepository
 from repositories.tasks import TaskRepository
 from services import moderation
@@ -9,23 +11,40 @@ class PredictionRepository:
         self.cache = cache
         self.connect = connect
 
+    @asynccontextmanager
+    async def task_transaction(self):
+        async with self.connect() as conn, conn.transaction():
+            yield TaskRepository(conn)
+
     async def get_task(self, task_id: int) -> dict | None:
-        key = task_key(task_id)
-        cached = await self.cache.get(key)
+        cached = await self.cache.get_task(task_id)
         if cached is not None:
             return cached
-        async with self.connect() as conn, conn.transaction():
+        async with self.task_transaction() as tasks:
             # FOR SHARE держится до заполнения кэша: воркер сбросит ключ уже после SET.
-            row = await TaskRepository(conn).get(task_id)
+            row = await tasks.get(task_id)
             if row is None:
                 return None
             result = dict(row)
-            await self.cache.set(key, result)
+            await self.cache.set_task(task_id, result)
             return result
 
+    async def complete_task(
+        self, tasks: TaskRepository, task_id: int, item_id: int, result: bool
+    ) -> float | None:
+        elapsed = await tasks.complete(task_id, item_id, result)
+        if elapsed is not None:
+            await self.cache.delete_task(task_id)
+        return elapsed
+
+    async def fail_task(self, tasks: TaskRepository, task_id: int, error_message: str) -> float | None:
+        elapsed = await tasks.fail(task_id, error_message)
+        if elapsed is not None:
+            await self.cache.delete_task(task_id)
+        return elapsed
+
     async def predict_item(self, item_id: int) -> bool | None:
-        key = item_key(item_id)
-        cached = await self.cache.get(key)
+        cached = await self.cache.get_item(item_id)
         if cached is not None:
             return cached
         async with self.connect() as conn:
@@ -40,18 +59,13 @@ class PredictionRepository:
         async with self.connect() as conn, conn.transaction():
             if await ItemRepository(conn).get_for_prediction(item_id, lock=True) is None:
                 return None
-            await self.cache.set(key, result)
+            await self.cache.set_item(item_id, result)
             return result
 
     async def close(self, item_id: int) -> bool:
         async with self.connect() as conn, conn.transaction():
-            item = await conn.fetchval(
-                "UPDATE advertisements SET is_closed = true WHERE id = $1 RETURNING id", item_id
-            )
-            if item is None:
+            if not await ItemRepository(conn).close(item_id):
                 return False
-            tasks = await conn.fetch(
-                "DELETE FROM moderation_results WHERE item_id = $1 RETURNING id", item_id
-            )
-            await self.cache.delete(item_key(item_id), *(task_key(t["id"]) for t in tasks))
+            task_ids = await TaskRepository(conn).delete_for_item(item_id)
+            await self.cache.delete_item(item_id, task_ids)
             return True

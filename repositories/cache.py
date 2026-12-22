@@ -18,14 +18,6 @@ for outcome in ("hit", "miss", "error"):
 TTL_SECONDS = 300
 
 
-def task_key(task_id: int) -> str:
-    return f"moderation:task:{task_id}"
-
-
-def item_key(item_id: int) -> str:
-    return f"moderation:item:{item_id}"
-
-
 @contextmanager
 def tolerate_errors(operation: str):
     try:
@@ -39,7 +31,35 @@ class ResultCache:
     def __init__(self, client: Redis):
         self.client = client
 
-    async def get(self, key: str):
+    @staticmethod
+    def _task_key(task_id: int) -> str:
+        return f"moderation:task:{task_id}"
+
+    @staticmethod
+    def _item_key(item_id: int) -> str:
+        return f"moderation:item:{item_id}"
+
+    async def get_task(self, task_id: int) -> dict | None:
+        return await self._get(self._task_key(task_id))
+
+    async def set_task(self, task_id: int, value: dict) -> None:
+        await self._set(self._task_key(task_id), value)
+
+    async def delete_task(self, task_id: int) -> None:
+        with tolerate_errors("DEL"):
+            await self.client.delete(self._task_key(task_id))
+
+    async def get_item(self, item_id: int) -> bool | None:
+        return await self._get(self._item_key(item_id))
+
+    async def set_item(self, item_id: int, value: bool) -> None:
+        await self._set(self._item_key(item_id), value)
+
+    async def delete_item(self, item_id: int, task_ids: list[int]) -> None:
+        with tolerate_errors("DEL"):
+            await self.client.delete(self._item_key(item_id), *(self._task_key(t) for t in task_ids))
+
+    async def _get(self, key: str):
         with tolerate_errors("GET"):
             raw = await self.client.get(key)
             value = json.loads(raw) if raw is not None else None
@@ -47,13 +67,9 @@ class ResultCache:
             return value
         return None
 
-    async def set(self, key: str, value):
+    async def _set(self, key: str, value):
         with tolerate_errors("SET"):
             await self.client.set(key, json.dumps(value, ensure_ascii=False), ex=TTL_SECONDS)
-
-    async def delete(self, *keys: str):
-        with tolerate_errors("DEL"):
-            await self.client.delete(*keys)
 
 
 @asynccontextmanager

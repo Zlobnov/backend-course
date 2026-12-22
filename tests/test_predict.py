@@ -1,12 +1,15 @@
+import json
 from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
 
+from database import get_connection
 from main import app
 from repositories.advertisements import AdvertisementRepository
 from routers.predict import get_moderation_service
 from schemas import Advertisement
+from services import audit
 from services.moderation import ModerationService
 
 
@@ -30,6 +33,7 @@ def payload():
 def client():
     service = ModerationService(AdvertisementRepository())
     app.dependency_overrides[get_moderation_service] = lambda: service
+    app.dependency_overrides[get_connection] = lambda: Mock()
     with TestClient(app) as test_client:
         yield test_client
     app.dependency_overrides.clear()
@@ -39,6 +43,28 @@ def test_root(client):
     response = client.get("/")
     assert response.status_code == 200
     assert response.json() == {"message": "Hello World"}
+
+
+@pytest.mark.parametrize("method, path", [
+    ("post", "/predict"), ("post", "/simple_predict"), ("post", "/async_predict"),
+    ("get", "/moderation_result/{task_id}"), ("post", "/close"),
+])
+def test_documented_validation_status(client, method, path):
+    responses = client.get("/openapi.json").json()["paths"][path][method]["responses"]
+    response = client.request(method, path.replace("{task_id}", "0"))
+    assert response.status_code == 400
+    assert "400" in responses and "422" not in responses
+
+
+def test_background_audit_keeps_request_id(client, payload, tmp_path, monkeypatch):
+    log = tmp_path / "predictions.jsonl"
+    monkeypatch.setattr(audit, "AUDIT_PATH", log)
+    response = client.post("/predict", json=payload, headers={"X-Request-ID": "audit-10"})
+    assert response.status_code == 200
+    entry = json.loads(log.read_text())
+    assert entry["trace_id"] == response.headers["X-Request-ID"] == "audit-10"
+    assert entry["endpoint"] == "/predict" and entry["item_id"] == payload["item_id"]
+    assert entry["is_violation"] == response.json()
 
 
 @pytest.mark.parametrize(

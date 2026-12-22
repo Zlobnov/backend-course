@@ -10,7 +10,7 @@ from httpx import ASGITransport, AsyncClient
 from database import get_connection, get_database_url
 from jobs.moderation_worker import handle_message
 from main import app
-from repositories.cache import item_key, open_cache, task_key
+from repositories.cache import ResultCache, open_cache
 from repositories.postgres import ItemRepository, UserRepository
 from repositories.predictions import PredictionRepository
 from repositories.tasks import TaskRepository
@@ -26,17 +26,19 @@ def anyio_backend():
     return "asyncio"
 
 
-@pytest.mark.parametrize("method,key,value", [
-    ("get_task", "moderation:task:7", {"task_id": 7, "status": "pending"}),
-    ("predict_item", "moderation:item:7", False),
+@pytest.mark.parametrize("method,lookup,value", [
+    ("get_task", "get_task", {"task_id": 7, "status": "pending"}),
+    ("predict_item", "get_item", False),
 ])
-async def test_hit_does_not_open_database(stub_cache, method, key, value):
-    stub_cache.get.return_value = value
+async def test_hit_does_not_open_database(stub_cache, method, lookup, value):
+    read_cache = getattr(stub_cache, lookup)
+    read_cache.return_value = value
     connect = Mock(side_effect=AssertionError("cache hit opened PostgreSQL"))
     repo = PredictionRepository(stub_cache, connect)
     assert await getattr(repo, method)(7) == value
-    stub_cache.get.assert_awaited_once_with(key)
-    stub_cache.set.assert_not_awaited()
+    read_cache.assert_awaited_once_with(7)
+    stub_cache.set_task.assert_not_awaited()
+    stub_cache.set_item.assert_not_awaited()
     connect.assert_not_called()
 
 
@@ -51,12 +53,46 @@ async def test_task_miss_reads_database_and_caches_existing_row(monkeypatch, stu
 
     repo = PredictionRepository(stub_cache, connect)
     assert await repo.get_task(8) == row
-    stub_cache.get.assert_awaited_once_with("moderation:task:8")
+    stub_cache.get_task.assert_awaited_once_with(8)
     lookup.assert_awaited_once_with(8)
     if row is None:
-        stub_cache.set.assert_not_awaited()
+        stub_cache.set_task.assert_not_awaited()
     else:
-        stub_cache.set.assert_awaited_once_with("moderation:task:8", row)
+        stub_cache.set_task.assert_awaited_once_with(8, row)
+
+
+async def test_item_miss_writes_negative_prediction(monkeypatch, stub_cache, fast_model):
+    ad = SimpleNamespace(is_verified_seller=True, images_qty=0)
+    lookup = AsyncMock(return_value=ad)
+    monkeypatch.setattr(ItemRepository, "get_for_prediction", lookup)
+
+    @asynccontextmanager
+    async def connect():
+        yield MagicMock()
+
+    repo = PredictionRepository(stub_cache, connect)
+    assert await repo.predict_item(7) is False
+    stub_cache.get_item.assert_awaited_once_with(7)
+    stub_cache.set_item.assert_awaited_once_with(7, False)
+    lookup.assert_awaited_with(7, lock=True)
+
+
+async def test_close_invalidates_item_and_all_its_tasks(monkeypatch):
+    close = AsyncMock(return_value=True)
+    delete = AsyncMock(return_value=[8, 9])
+    monkeypatch.setattr(ItemRepository, "close", close)
+    monkeypatch.setattr(TaskRepository, "delete_for_item", delete)
+
+    @asynccontextmanager
+    async def connect():
+        yield MagicMock()
+
+    redis = AsyncMock()
+    repo = PredictionRepository(ResultCache(redis), connect)
+    assert await repo.close(7)
+    close.assert_awaited_once_with(7)
+    delete.assert_awaited_once_with(7)
+    redis.delete.assert_awaited_once_with("moderation:item:7", "moderation:task:8", "moderation:task:9")
 
 
 async def test_model_delay_uses_sample_without_blocking(monkeypatch):
@@ -77,20 +113,20 @@ async def real_cache():
 
 @pytest.mark.integration
 async def test_redis_stores_values_with_ttl_and_deletes_multiple_keys(real_cache):
-    prefix = f"test:moderation:{uuid4().hex}:"
-    first, second = prefix + "task", prefix + "item"
+    task_id, item_id = uuid4().int, uuid4().int
+    first, second = f"moderation:task:{task_id}", f"moderation:item:{item_id}"
     try:
-        assert await real_cache.get(first) is None
-        await real_cache.set(first, {"is_violation": None, "status": "pending"})
-        await real_cache.set(second, False)
-        assert await real_cache.get(first) == {"is_violation": None, "status": "pending"}
-        assert await real_cache.get(second) is False
+        assert await real_cache.get_task(task_id) is None
+        await real_cache.set_task(task_id, {"is_violation": None, "status": "pending"})
+        await real_cache.set_item(item_id, False)
+        assert await real_cache.get_task(task_id) == {"is_violation": None, "status": "pending"}
+        assert await real_cache.get_item(item_id) is False
         for key in (first, second):
             assert 295 <= await real_cache.client.ttl(key) <= 300
-        await real_cache.delete(first, second)
+        await real_cache.delete_item(item_id, [task_id])
         assert await real_cache.client.exists(first, second) == 0
     finally:
-        await real_cache.delete(first, second)
+        await real_cache.delete_item(item_id, [task_id])
 
 
 @pytest.fixture
@@ -112,7 +148,7 @@ async def item(connection, real_cache):
     try:
         yield item_id
     finally:
-        await real_cache.delete(item_key(item_id))
+        await real_cache.delete_item(item_id, [])
 
 
 @pytest.fixture
@@ -138,18 +174,18 @@ async def http(connection, pool, real_cache, monkeypatch, fast_model):
 
 @pytest.fixture
 async def create_task(http, real_cache, item):
-    keys = []
+    task_ids = []
 
     async def create():
         response = await http.post("/async_predict", json={"item_id": item})
         assert response.status_code == 200
         task_id = response.json()["task_id"]
-        keys.append(task_key(task_id))
+        task_ids.append(task_id)
         return task_id
 
     yield create
-    if keys:
-        await real_cache.delete(*keys)
+    for task_id in task_ids:
+        await real_cache.delete_task(task_id)
 
 
 @pytest.mark.integration
@@ -160,7 +196,7 @@ async def test_worker_invalidates_cached_pending(
     task_id = await create_task()
     url = f"/moderation_result/{task_id}"
     assert (await http.get(url)).json()["status"] == "pending"
-    assert (await real_cache.get(task_key(task_id)))["status"] == "pending"
+    assert (await real_cache.get_task(task_id))["status"] == "pending"
     payload = await connection.fetchval(
         "SELECT payload FROM outbox WHERE key = $1 AND payload->>'task_id' = $2",
         str(item), str(task_id),
@@ -171,10 +207,10 @@ async def test_worker_invalidates_cached_pending(
     record = SimpleNamespace(topic="moderation.requests", partition=0, offset=0,
                              value=payload.encode(), key=str(item).encode())
     await handle_message(pool, producer, record, real_cache)
-    assert await real_cache.get(task_key(task_id)) is None
+    assert await real_cache.get_task(task_id) is None
     result = (await http.get(url)).json()
     assert result["status"] == status
-    assert await real_cache.get(task_key(task_id)) == result
+    assert await real_cache.get_task(task_id) == result
     if deleted:
         assert result["error_message"]
         producer.send_and_wait.assert_awaited_once()
@@ -188,7 +224,7 @@ async def test_close_clears_item_and_all_task_results(http, connection, item, cr
     params = {"item_id": item}
     first = await http.post("/simple_predict", params=params)
     assert first.status_code == 200 and first.json() is False
-    assert await real_cache.get(item_key(item)) is False
+    assert await real_cache.get_item(item) is False
     await http.post("/simple_predict", params=params)
     moderation.model_delay.assert_awaited_once()
 
@@ -196,7 +232,7 @@ async def test_close_clears_item_and_all_task_results(http, connection, item, cr
     for task in tasks:
         result = await http.get(f"/moderation_result/{task}")
         assert result.status_code == 200
-        assert await real_cache.get(task_key(task)) == result.json()
+        assert await real_cache.get_task(task) == result.json()
 
     for _ in range(2):
         response = await http.post("/close", params=params)
@@ -204,9 +240,9 @@ async def test_close_clears_item_and_all_task_results(http, connection, item, cr
         assert response.json() == {"item_id": item, "is_closed": True}
     assert await connection.fetchval("SELECT is_closed FROM advertisements WHERE id=$1", item)
     assert await connection.fetchval("SELECT count(*) FROM moderation_results WHERE item_id=$1", item) == 0
-    assert await real_cache.get(item_key(item)) is None
+    assert await real_cache.get_item(item) is None
     for task in tasks:
-        assert await real_cache.get(task_key(task)) is None
+        assert await real_cache.get_task(task) is None
         assert (await http.get(f"/moderation_result/{task}")).status_code == 404
     assert (await http.post("/simple_predict", params=params)).status_code == 404
     assert (await http.post("/async_predict", json=params)).status_code == 404

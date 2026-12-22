@@ -2,15 +2,18 @@ import asyncio
 import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 from uuid import UUID
 
+import asyncpg
 import pytest
 from aiokafka import TopicPartition
 from prometheus_client import REGISTRY
 
 from jobs import moderation_worker as worker
 from jobs.outbox_relay import publish_one, update_metrics
+from repositories.cache import ResultCache
+from repositories.tasks import TaskRepository
 from services import moderation
 from services.moderation import ModerationService
 from services.tracing import trace_id
@@ -131,6 +134,66 @@ async def test_temporary_failures_then_success(stub_cache, pool, event, record, 
     assert calls == 3 and sleep.await_count == 2
     producer.send_and_wait.assert_not_awaited()
     assert await connection.fetchval("SELECT status FROM moderation_results") == "completed"
+
+
+@pytest.mark.parametrize("scenario,attempts", [
+    ("completed", 1), ("missing_item", 1), ("connection_error", 3),
+])
+async def test_worker_invalidates_task_on_final_status(monkeypatch, scenario, attempts):
+    event = {
+        "event_id": "d95d8540-a676-43d9-a317-287c02feba07",
+        "item_id": 7, "task_id": 8, "created_at": "2026-12-01T10:00:00Z",
+    }
+    record = SimpleNamespace(
+        topic="moderation.requests", partition=1, offset=8, key=b"7", value=json.dumps(event).encode(),
+    )
+    connection = MagicMock()
+    connection.fetchval = AsyncMock()
+    connection.fetchrow = AsyncMock(return_value={"item_id": 7, "status": "pending"})
+    connection.fetchval.side_effect = [True] if scenario == "connection_error" else [False, True]
+    failures = 0
+
+    @asynccontextmanager
+    async def acquire(*, timeout):
+        nonlocal failures
+        # После трёх ошибок подключения база снова доступна для записи failed.
+        if scenario == "connection_error" and failures < 3:
+            failures += 1
+            raise asyncpg.PostgresConnectionError("offline")
+        yield connection
+
+    ad = None if scenario == "missing_item" else SimpleNamespace(is_verified_seller=False, images_qty=0)
+    monkeypatch.setattr(worker.ItemRepository, "get_for_prediction", AsyncMock(return_value=ad))
+    complete, fail = AsyncMock(return_value=0.1), AsyncMock(return_value=0.1)
+    monkeypatch.setattr(TaskRepository, "complete", complete)
+    monkeypatch.setattr(TaskRepository, "fail", fail)
+    sleep, producer, redis = AsyncMock(), AsyncMock(), AsyncMock()
+    monkeypatch.setattr(worker.asyncio, "sleep", sleep)
+
+    await worker.handle_message(SimpleNamespace(acquire=acquire), producer, record, ResultCache(redis))
+    redis.delete.assert_awaited_once_with("moderation:task:8")
+    assert sleep.await_count == attempts - 1
+    if scenario == "completed":
+        complete.assert_awaited_once_with(8, 7, True)
+        fail.assert_not_awaited()
+        producer.send_and_wait.assert_not_awaited()
+    else:
+        complete.assert_not_awaited()
+        producer.send_and_wait.assert_awaited_once()
+        sent = producer.send_and_wait.await_args
+        assert sent.args == ("moderation.requests.dlq",)
+        assert sent.kwargs["key"] == record.key
+        payload = json.loads(sent.kwargs["value"])
+        assert payload["message"] == event
+        assert payload["attempts"] == attempts
+        if scenario == "connection_error":
+            assert failures == 3
+            assert payload["error_type"] == "TemporaryModerationError"
+            assert payload["error_message"] == "offline"
+        else:
+            assert payload["error_type"] == "PermanentModerationError"
+            assert payload["error_message"] == "Объявление не найдено"
+        fail.assert_awaited_once_with(8, payload["error_message"])
 
 
 @pytest.mark.parametrize("failure", [TimeoutError, moderation.ModelError])

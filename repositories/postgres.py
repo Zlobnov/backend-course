@@ -48,3 +48,9 @@ class ItemRepository:
             item_id,
         )
         return Advertisement(**dict(row)) if row is not None else None
+
+    async def close(self, item_id: int) -> bool:
+        item = await self._connection.fetchval(
+            "UPDATE advertisements SET is_closed = true WHERE id = $1 RETURNING id", item_id
+        )
+        return item is not None

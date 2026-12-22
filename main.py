@@ -29,7 +29,21 @@ async def lifespan(app: FastAPI):
         yield
 
 
-app = FastAPI(title="Модерация объявлений", lifespan=lifespan)
+class ModerationAPI(FastAPI):
+    def openapi(self):
+        schema = super().openapi()
+        # Общий обработчик RequestValidationError возвращает 400 на всех маршрутах.
+        for path in schema["paths"].values():
+            for operation in path.values():
+                responses = operation.get("responses", {})
+                validation = responses.pop("422", None)
+                if validation is not None:
+                    responses.setdefault("400", {"description": "Ошибка валидации"})
+                    responses["400"]["content"] = validation["content"]
+        return schema
+
+
+app = ModerationAPI(title="Модерация объявлений", lifespan=lifespan)
 app.add_middleware(RequestMetrics)
 app.include_router(router)
 

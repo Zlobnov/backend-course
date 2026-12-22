@@ -3,6 +3,7 @@ import fcntl
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
 import asyncpg
 
@@ -41,6 +42,7 @@ async def run(log_path=Path("logs/moderation_monitor.log"), lock_path=Path("logs
         except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError) as error:
             record = {"ok": False, "error": str(error) or type(error).__name__}
         record["time"] = datetime.now(timezone.utc).isoformat()
+        record["trace_id"] = uuid4().hex
         with log_path.open("a", encoding="utf-8") as log:
             log.write(json.dumps(record, ensure_ascii=False) + "\n")
 

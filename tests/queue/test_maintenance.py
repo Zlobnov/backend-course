@@ -61,6 +61,7 @@ async def test_monitor_reports_unavailable_database(tmp_path, monkeypatch):
     await monitor.run(log, tmp_path / "monitor.lock")
     line, = log.read_text().splitlines()
     report = json.loads(line)
+    assert report["trace_id"]
     assert report["ok"] is False
     assert "database unavailable" in report["error"]
 
